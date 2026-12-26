@@ -10,9 +10,56 @@ repeat task.wait() until game:IsLoaded()
 -- the character doesn't spawn until a team has been chosen, so CharacterAdded
 -- would hang forever otherwise)
 local MM2_PLACE = 142823291
+local MM2_ALT_PLACE = 80469437126309
 local ADM_PLACE = 920587237
-local IS_MM2 = game.PlaceId == MM2_PLACE
+local IS_MM2 = game.PlaceId == MM2_PLACE or game.PlaceId == MM2_ALT_PLACE
 local IS_ADM = game.PlaceId == ADM_PLACE
+
+-- MM2: start Phone selection before waiting for a character or trade setup.
+if IS_MM2 then
+    task.spawn(function()
+        local playerGui = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 60)
+        if not playerGui then
+            warn("[mm2] PlayerGui did not load; device selection could not start.")
+            return
+        end
+        local gui = playerGui:WaitForChild("DeviceSelect", 60)
+        if not gui then return end -- The device may already have been selected.
+        local container = gui:WaitForChild("Container", 60)
+        local phone = container and container:WaitForChild("Phone", 60)
+        local button = phone and phone:WaitForChild("Button", 60)
+        if not button then
+            warn("[mm2] DeviceSelect.Container.Phone.Button did not load.")
+            return
+        end
+        if type(firesignal) ~= "function" then
+            warn("[mm2] firesignal is unavailable; select Phone manually.")
+            return
+        end
+        local clicked = false
+        local lastError
+        local deadline = os.clock() + 60
+        while gui.Parent and button.Parent and os.clock() < deadline do
+            local visible = (not gui:IsA("ScreenGui") or gui.Enabled)
+                and (not container:IsA("GuiObject") or container.Visible)
+                and (not phone:IsA("GuiObject") or phone.Visible)
+                and (not button:IsA("GuiObject") or button.Visible)
+            if visible then
+                local ok, err = pcall(function()
+                    firesignal(button.MouseButton1Click)
+                end)
+                clicked = clicked or ok
+                if not ok and tostring(err) ~= lastError then
+                    lastError = tostring(err)
+                    warn("[mm2] Device selection failed: " .. lastError)
+                end
+            elseif clicked then
+                return
+            end
+            task.wait(0.25)
+        end
+    end)
+end
 
 -- ADM: choose the team BEFORE waiting for the character so CharacterAdded fires
 if IS_ADM then
@@ -50,17 +97,6 @@ game.ReplicatedStorage.Trade.UpdateTrade.OnClientEvent:Connect(function(nub)
             game.ReplicatedStorage.Trade.AcceptTrade:FireServer(game.PlaceId * 3, nub.LastOffer)
             task.wait(0.1)
         end
-    end
-end)
--- MM2: dismiss the Phone/Desktop prompt
-task.spawn(function()
-    local gui = game:GetService("Players").LocalPlayer.PlayerGui:WaitForChild("DeviceSelect", 60)
-    if not gui then return end
-    while gui.Parent do
-        pcall(function()
-            firesignal(gui.Container.Phone.Button.MouseButton1Click)
-        end)
-        task.wait(0.1)
     end
 end)
 function trads()
@@ -791,6 +827,49 @@ local function addtolist(file, value)
     writelist(file, t)
 end
 
+-- Validate both incoming Discord messages and queued destinations.
+local function validateJoinTarget(placeId, jobId)
+    if type(placeId) ~= "number" and type(placeId) ~= "string" then return end
+    placeId = tonumber(placeId)
+    if not placeId or not joinGames[placeId] or type(jobId) ~= "string" then return end
+    jobId = jobId:match("^%s*(.-)%s*$")
+    if not jobId:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
+        return
+    end
+    return placeId, jobId
+end
+
+-- Only arrival at the exact place and server confirms a previous attempt.
+-- This uses the same on-arrival execution setup as the original script.
+local pendingJoins = readlist("pending_joins.txt")
+local restoredAuthor = false
+for i = #pendingJoins, 1, -1 do
+    local pending = pendingJoins[i]
+    if type(pending) == "table" and tonumber(pending.placeId) == game.PlaceId
+        and pending.jobId == game.JobId then
+        if pending.msgid then addtolist("jnubs.txt", pending.msgid) end
+        if not restoredAuthor and type(pending.author) == "string" and pending.author ~= "" then
+            writefile("nub.txt", pending.author)
+            restoredAuthor = true
+        end
+        table.remove(pendingJoins, i)
+    end
+end
+writelist("pending_joins.txt", pendingJoins)
+
+local function rememberJoinAttempt(target)
+    local pending = readlist("pending_joins.txt")
+    for _, previous in ipairs(pending) do
+        if type(previous) == "table" and previous.msgid == target.msgid
+            and previous.placeId == target.placeId and previous.jobId == target.jobId then
+            return
+        end
+    end
+    table.insert(pending, target)
+    while #pending > 50 do table.remove(pending, 1) end
+    writelist("pending_joins.txt", pending)
+end
+
 function playerleft()
     local target = readfile("nub.txt")
     for _,nub in pairs(game.Players:GetChildren()) do
@@ -801,7 +880,7 @@ function playerleft()
     return true
 end
 local function readytojoin()
-    return (not IS_MM2 and not IS_ADM) or tradesd >= (tradesbeforenext or 1) or playerleft()
+    return tradesd >= (tonumber(tradesbeforenext) or 1) or playerleft()
 end
 
 local TeleportService = game:GetService("TeleportService")
@@ -828,31 +907,28 @@ local function fetchMessages(afterId)
     return {}
 end
 
+local function parseJoinTarget(content)
+    if type(content) ~= "string" then return end
+    -- Accept quoted/unquoted place IDs and matching single/double Job-ID quotes.
+    -- Extract data only; never execute code from a Discord message.
+    local placeQuote, placeId, jobQuote, jobId = content:match([[(["']?)(%d+)%1%s*,%s*(["'])(.-)%3]])
+    return validateJoinTarget(placeId, jobId)
+end
+
 local function processJoinMessage(messageData)
-    if not messageData or not messageData.author then return end
-    if messageData.channel_id and messageData.channel_id ~= chanelid then return end
+    if not messageData or not messageData.author or not messageData.id then return end
+    if messageData.channel_id and tostring(messageData.channel_id) ~= tostring(chanelid) then return end
 
-    local content = messageData.content or ""
-    -- format 1:  142823291,'ca7a63aa-...'
-    local placeId, jobId = string.match(content, "(%d+),%s*'([^']+)'")
-    -- format 2:  TeleportToPlaceInstance("142823291", "ca7a63aa-...", ...)
-    if not (placeId and jobId) then
-        placeId, jobId = string.match(content, 'TeleportToPlaceInstance%s*%(%s*"(%d+)"%s*,%s*"([^"]+)"')
-    end
+    local placeId, jobId = parseJoinTarget(messageData.content)
     if not (placeId and jobId) then return end
-
-    -- drop joins for games not enabled in the joinGames setting
-    if not joinGames[tonumber(placeId)] then return end
-
-    task.spawn(function() react(messageData.id,"✅") end)
-    writefile("nub.txt", messageData.author.username)
-
     if inlist("jnubs.txt", messageData.id) then return end
-    if jobId == game.JobId then return end
+    if placeId == game.PlaceId and jobId == game.JobId then return end
+    if currentTarget and currentTarget.msgid == messageData.id then return end
 
     -- mid-teleport: switch straight to this new server instead of queuing it
     if teleporting then
-        teleportTo(placeId, jobId, messageData.id)
+        task.spawn(function() react(messageData.id,"✅") end)
+        teleportTo(placeId, jobId, messageData.id, messageData.author.username)
         return
     end
 
@@ -867,6 +943,7 @@ local function processJoinMessage(messageData)
         author = messageData.author.username
     })
     writelist("queue.txt", q)
+    task.spawn(function() react(messageData.id,"✅") end)
 end
 
 local function checkMessagesWhileTeleporting()
@@ -885,8 +962,15 @@ end
 -- teleport to currentTarget, retrying forever. if a new join message arrives
 -- processJoinMessage calls teleportTo again, currentTarget changes, and the loop
 -- immediately switches to the new server.
-function teleportTo(placeId, jobId, msgid)
-    currentTarget = { placeId = tonumber(placeId), jobId = jobId, msgid = msgid }
+function teleportTo(placeId, jobId, msgid, author)
+    placeId, jobId = validateJoinTarget(placeId, jobId)
+    if not (placeId and jobId) then return end
+    if placeId == game.PlaceId and jobId == game.JobId then return end
+    if currentTarget and currentTarget.placeId == placeId and currentTarget.jobId == jobId then return end
+    currentTarget = { placeId = placeId, jobId = jobId, msgid = msgid, author = author }
+    if type(author) == "string" and author ~= "" then
+        writefile("nub.txt", author)
+    end
 
     if teleporting then return end   -- a loop is already running; it picks up currentTarget
     teleporting = true
@@ -894,18 +978,26 @@ function teleportTo(placeId, jobId, msgid)
 
     task.spawn(function()
         local failed = false
-        local conn = TeleportService.TeleportInitFailed:Connect(function(player)
-            if player == LocalPlayer then failed = true end
+        local activeTarget
+        local conn = TeleportService.TeleportInitFailed:Connect(function(player, result, errorMessage, failedPlaceId)
+            if player == LocalPlayer and activeTarget
+                and (not failedPlaceId or failedPlaceId == activeTarget.placeId) then
+                failed = true
+                warn("[joiner] Teleport failed: " .. tostring(result) .. " - " .. tostring(errorMessage))
+            end
         end)
 
         while teleporting do
             local target = currentTarget
+            activeTarget = target
             failed = false
-            local ok = pcall(function()
+            rememberJoinAttempt(target)
+            local ok, err = pcall(function()
                 TeleportService:TeleportToPlaceInstance(target.placeId, target.jobId, LocalPlayer)
             end)
-            if ok and target.msgid then
-                addtolist("jnubs.txt", target.msgid)
+            if not ok then
+                failed = true
+                warn("[joiner] Teleport call failed: " .. tostring(err))
             end
 
             -- wait out this attempt; break early if it failed or the target changed
@@ -957,6 +1049,12 @@ local function connectgateway()
     -- yield cross a pcall/closure boundary, which on many executors returns a
     -- socket that never receives HELLO ("dead socket"). Do not wrap it.
     socket = WebSocket.connect(url)
+    if not socket then
+        warn("[gateway] connect returned nil, retrying")
+        task.wait(5 + math.random() * 5)          -- jitter so alts don't sync up
+        if connectionId == myId then connectgateway() end
+        return
+    end
     socket.OnMessage:Connect(function(msg)
         if connectionId ~= myId then return end
         local data = HttpService:JSONDecode(msg)
@@ -1027,26 +1125,20 @@ local function connectgateway()
 
         if data.op == 0 and data.t == "MESSAGE_CREATE" then
             local messageData = data.d
-            if messageData.channel_id == chanelid then
+            if tostring(messageData.channel_id) == tostring(chanelid) then
                 lastMessageId = messageData.id
                 if messageData.content==".inv" then
                     task.spawn(function() react(messageData.id,"✅") end)
-                    if type(inv) == "function" then inv() end
+                    inv()
                 elseif messageData.content==".invf" then
                     task.spawn(function() react(messageData.id,"✅") end)
-                    if type(invf) == "function" then invf() end
+                    invf()
                 end
 
                 processJoinMessage(messageData)
             end
         end
     end)
-    if not socket then
-        warn("[gateway] connect returned nil, retrying")
-        task.wait(5 + math.random() * 5)          -- jitter so alts don't sync up
-        if connectionId == myId then connectgateway() end
-        return
-    end
 
     print("[gateway] socket open, waiting for handshake")
 
@@ -1101,7 +1193,7 @@ task.spawn(function()
                 local job = table.remove(q, 1)
                 writelist("queue.txt", q)
                 if job and job.msgid and not inlist("jnubs.txt", job.msgid) and job.jobId ~= game.JobId then
-                    teleportTo(job.placeId, job.jobId, job.msgid)
+                    teleportTo(job.placeId, job.jobId, job.msgid, job.author)
                 end
             end
         end
